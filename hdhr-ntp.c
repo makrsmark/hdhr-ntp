@@ -1,0 +1,259 @@
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define HDHR_IP "192.168.1.155"
+#define CHRONY_SOCK_MAGIC 0x534f434b
+#define TUNER0_SOCK "/var/run/chrony.tuner0.sock"
+#define TUNER1_SOCK "/var/run/chrony.tuner1.sock"
+#define FRAME_INTERVAL_NS 247111111L
+
+// Matches chrony's refclock SOCK sample format.
+struct chronySockSample {
+    struct timeval tv;
+    double offset;
+    int pulse;
+    int leap;
+    int pad;
+    int magic;
+};
+
+static void sleep_one_frame(void) {
+    struct timespec remaining = {0, FRAME_INTERVAL_NS};
+    while (nanosleep(&remaining, &remaining) == -1) {
+        if (errno != EINTR) {
+            perror("nanosleep");
+            return;
+        }
+    }
+}
+
+static bool read_l1_bits(const unsigned char *data, size_t length,
+                         size_t *position, unsigned int count, uint32_t *value) {
+    if (length > SIZE_MAX / 8 || *position > length * 8 ||
+        count > length * 8 - *position) {
+        return false;
+    }
+
+    *value = 0;
+    for (unsigned int i = 0; i < count; i++, (*position)++) {
+        *value = (*value << 1) |
+                 ((data[*position / 8] >> (7 - *position % 8)) & 1);
+    }
+    return true;
+}
+
+static bool parse_l1_time(const char *path,
+                          int64_t *sec, int64_t *msec,
+                          int64_t *usec, int64_t *nsec) {
+    static const char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        perror(path);
+        return false;
+    }
+
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t line_length = getline(&line, &capacity, fp);
+    if (line_length < 0) {
+        fprintf(stderr, "Cannot read L1 detail from %s\n", path);
+        free(line);
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+
+    size_t length = (size_t)line_length;
+    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+        length--;
+    if (length == 0 || length % 4 != 0) {
+        fprintf(stderr, "Invalid base64 L1 detail in %s\n", path);
+        free(line);
+        return false;
+    }
+
+    unsigned char *data = malloc(length / 4 * 3);
+    if (!data) {
+        perror("malloc");
+        free(line);
+        return false;
+    }
+
+    size_t data_length = 0;
+    bool valid = true;
+    for (size_t i = 0; i < length && valid; i += 4) {
+        uint32_t group = 0;
+        unsigned int padding = 0;
+        for (size_t j = 0; j < 4; j++) {
+            unsigned char c = (unsigned char)line[i + j];
+            const char *digit = c ? strchr(alphabet, c) : NULL;
+            if (c == '=' && i + 4 == length && j >= 2) {
+                padding++;
+                group <<= 6;
+            } else if (digit && !padding) {
+                group = (group << 6) | (uint32_t)(digit - alphabet);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if (valid) {
+            data[data_length++] = (unsigned char)(group >> 16);
+            if (padding < 2) data[data_length++] = (unsigned char)(group >> 8);
+            if (padding < 1) data[data_length++] = (unsigned char)group;
+        }
+    }
+    free(line);
+
+    uint32_t flag, num_rf, seconds, milliseconds, microseconds = 0, nanoseconds = 0;
+    size_t position = 5;
+    if (!valid || !read_l1_bits(data, data_length, &position, 2, &flag)) {
+        fprintf(stderr, "Invalid base64 or truncated L1 detail in %s\n", path);
+        free(data);
+        return false;
+    }
+    if (flag == 0) {
+        free(data);
+        return false;
+    }
+
+    /* L1 Basic is 200 bits; L1 Detail starts with version and bonding fields. */
+    position = 200 + 4;
+    valid = read_l1_bits(data, data_length, &position, 3, &num_rf);
+    if (valid) {
+        position += 19 * num_rf;
+        valid = read_l1_bits(data, data_length, &position, 32, &seconds) &&
+                read_l1_bits(data, data_length, &position, 10, &milliseconds) &&
+                (flag < 2 || read_l1_bits(data, data_length, &position, 10, &microseconds)) &&
+                (flag < 3 || read_l1_bits(data, data_length, &position, 10, &nanoseconds));
+    }
+    free(data);
+    if (!valid) {
+        fprintf(stderr, "Truncated L1 time in %s\n", path);
+        return false;
+    }
+
+    *sec = seconds;
+    *msec = milliseconds;
+    *usec = microseconds;
+    *nsec = nanoseconds;
+    return true;
+}
+
+static bool write_sock_sample(const char *sock_path,
+                              int64_t ref_sec, int64_t msec,
+                              int64_t usec, int64_t nsec) {
+    size_t path_len = strlen(sock_path);
+    if (path_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fprintf(stderr, "chrony SOCK path is too long: %s\n", sock_path);
+        return false;
+    }
+
+    struct timespec system_time;
+    if (clock_gettime(CLOCK_REALTIME, &system_time) != 0) {
+        perror("clock_gettime");
+        return false;
+    }
+
+    int64_t fractional_nsec = msec * 1000000LL + usec * 1000LL + nsec;
+    ref_sec += fractional_nsec / 1000000000LL;
+    fractional_nsec %= 1000000000LL;
+    if (fractional_nsec < 0) {
+        fractional_nsec += 1000000000LL;
+        ref_sec -= 1;
+    }
+
+    struct chronySockSample sample = {0};
+    sample.tv.tv_sec = system_time.tv_sec;
+    sample.tv.tv_usec = system_time.tv_nsec / 1000L;
+    sample.offset = (double)(ref_sec - (int64_t)system_time.tv_sec) +
+                    (double)fractional_nsec / 1000000000.0 -
+                    (double)system_time.tv_nsec / 1000000000.0;
+    sample.magic = CHRONY_SOCK_MAGIC;
+
+    struct sockaddr_un address = {0};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, sock_path, path_len + 1);
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return false;
+    }
+
+    ssize_t sent = sendto(fd, &sample, sizeof(sample), 0,
+                         (struct sockaddr *)&address, sizeof(address));
+    int saved_errno = errno;
+    close(fd);
+    if (sent != (ssize_t)sizeof(sample)) {
+        errno = sent < 0 ? saved_errno : EIO;
+        perror("sendto chrony SOCK");
+        return false;
+    }
+    return true;
+}
+
+static void poll_tuner(int unit, const char *channel,
+                       const char *tmp_path, const char *sock_path) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "hdhomerun_config %s set /tuner%d/channel \"%s\" >/dev/null 2>&1",
+             HDHR_IP, unit, channel);
+    if (system(cmd) != 0) {
+        fprintf(stderr, "Failed to set tuner%d channel to %s\n", unit, channel);
+        return;
+    }
+
+    snprintf(cmd, sizeof(cmd),
+             "hdhomerun_config %s get /tuner%d/l1detail > %s",
+             HDHR_IP, unit, tmp_path);
+
+    int64_t sec = 0, msec = 0, usec = 0, nsec = 0;
+    for (;;) {
+        if (system(cmd) == 0 &&
+            parse_l1_time(tmp_path, &sec, &msec, &usec, &nsec)) {
+            break;
+        }
+    }
+
+    if (write_sock_sample(sock_path, sec, msec, usec, nsec)) {
+        printf("tuner%d (%s) -> chrony SOCK %s\n",
+               unit, channel, sock_path);
+        fflush(stdout);
+    }
+}
+
+// NTP refclock implementation using sockfiles
+// uses `hdhomerun_config` to query L1 tuner details and sends them to chrony via UNIX domain sockets
+// by default it polls from WHUT (channel 33) and WNUV (channel 25)
+int main(int argc, char **argv) {
+    const char *sock0 = TUNER0_SOCK;
+    const char *sock1 = TUNER1_SOCK;
+    const char *channel0 = "atsc:33";
+    const char *channel1 = "atsc:25";
+    if (argc == 3) {
+        channel0 = argv[1];
+        channel1 = argv[2];
+    } else if (argc != 1) {
+        fprintf(stderr, "Usage: %s [tuner0-channel tuner1-channel]\n", argv[0]);
+        return 2;
+    }
+
+    for (;;) {
+        poll_tuner(0, channel0, "/tmp/hdhr_l1_tuner0.txt", sock0);
+        poll_tuner(1, channel1, "/tmp/hdhr_l1_tuner1.txt", sock1);
+        sleep_one_frame();
+    }
+    return 0;
+}
