@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "vendor/libhdhomerun/hdhomerun.h"
+
 #define HDHR_IP "192.168.1.155"
 #define CHRONY_SOCK_MAGIC 0x534f434b
 #define TUNER0_SOCK "/var/run/chrony.tuner0.sock"
@@ -52,41 +54,20 @@ static bool read_l1_bits(const unsigned char *data, size_t length,
     return true;
 }
 
-static bool parse_l1_time(const char *path,
+static bool parse_l1_time(const char *line,
                           int64_t *sec, int64_t *msec,
                           int64_t *usec, int64_t *nsec) {
     static const char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
-        perror(path);
-        return false;
-    }
-
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t line_length = getline(&line, &capacity, fp);
-    if (line_length < 0) {
-        fprintf(stderr, "Cannot read L1 detail from %s\n", path);
-        free(line);
-        fclose(fp);
-        return false;
-    }
-    fclose(fp);
-
-    size_t length = (size_t)line_length;
-    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
-        length--;
+    size_t length = strcspn(line, "\r\n");
     if (length == 0 || length % 4 != 0) {
-        fprintf(stderr, "Invalid base64 L1 detail in %s\n", path);
-        free(line);
+        fprintf(stderr, "Invalid base64 L1 detail\n");
         return false;
     }
 
     unsigned char *data = malloc(length / 4 * 3);
     if (!data) {
         perror("malloc");
-        free(line);
         return false;
     }
 
@@ -114,12 +95,10 @@ static bool parse_l1_time(const char *path,
             if (padding < 1) data[data_length++] = (unsigned char)group;
         }
     }
-    free(line);
-
     uint32_t flag, num_rf, seconds, milliseconds, microseconds = 0, nanoseconds = 0;
     size_t position = 5;
     if (!valid || !read_l1_bits(data, data_length, &position, 2, &flag)) {
-        fprintf(stderr, "Invalid base64 or truncated L1 detail in %s\n", path);
+        fprintf(stderr, "Invalid base64 or truncated L1 detail\n");
         free(data);
         return false;
     }
@@ -140,7 +119,7 @@ static bool parse_l1_time(const char *path,
     }
     free(data);
     if (!valid) {
-        fprintf(stderr, "Truncated L1 time in %s\n", path);
+        fprintf(stderr, "Truncated L1 time\n");
         return false;
     }
 
@@ -204,25 +183,34 @@ static bool write_sock_sample(const char *sock_path,
     return true;
 }
 
-static void poll_tuner(int unit, const char *channel,
-                       const char *tmp_path, const char *sock_path) {
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd),
-             "hdhomerun_config %s set /tuner%d/channel \"%s\" >/dev/null 2>&1",
-             HDHR_IP, unit, channel);
-    if (system(cmd) != 0) {
-        fprintf(stderr, "Failed to set tuner%d channel to %s\n", unit, channel);
+static void poll_tuner(struct hdhomerun_device_t *device, int unit,
+                       const char *channel, const char *sock_path) {
+    char name[64];
+    char *error = NULL;
+    snprintf(name, sizeof(name), "/tuner%d/channel", unit);
+    int result = hdhomerun_device_set_var(device, name, channel, NULL, &error);
+    if (result <= 0) {
+        fprintf(stderr, "Failed to set tuner%d channel to %s: %s\n",
+                unit, channel, error ? error : "communication error");
         return;
     }
 
-    snprintf(cmd, sizeof(cmd),
-             "hdhomerun_config %s get /tuner%d/l1detail > %s",
-             HDHR_IP, unit, tmp_path);
-
+    snprintf(name, sizeof(name), "/tuner%d/l1detail", unit);
     int64_t sec = 0, msec = 0, usec = 0, nsec = 0;
     for (;;) {
-        if (system(cmd) == 0 &&
-            parse_l1_time(tmp_path, &sec, &msec, &usec, &nsec)) {
+        char *detail = NULL;
+        error = NULL;
+        result = hdhomerun_device_get_var(device, name, &detail, &error);
+        if (result <= 0) {
+            fprintf(stderr, "Failed to get tuner%d L1 detail: %s\n",
+                    unit, error ? error : "communication error");
+            return;
+        }
+        if (!detail) {
+            fprintf(stderr, "Failed to get tuner%d L1 detail: empty response\n", unit);
+            return;
+        }
+        if (parse_l1_time(detail, &sec, &msec, &usec, &nsec)) {
             break;
         }
     }
@@ -235,7 +223,7 @@ static void poll_tuner(int unit, const char *channel,
 }
 
 // NTP refclock implementation using sockfiles
-// uses `hdhomerun_config` to query L1 tuner details and sends them to chrony via UNIX domain sockets
+// uses libhdhomerun to query L1 tuner details and sends them to chrony via UNIX domain sockets
 // by default it polls from WHUT (channel 33) and WNUV (channel 25)
 int main(int argc, char **argv) {
     const char *sock0 = TUNER0_SOCK;
@@ -250,9 +238,15 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    struct hdhomerun_device_t *device = hdhomerun_device_create_from_str(HDHR_IP, NULL);
+    if (!device) {
+        fprintf(stderr, "Failed to create HDHomeRun device for %s\n", HDHR_IP);
+        return 1;
+    }
+
     for (;;) {
-        poll_tuner(0, channel0, "/tmp/hdhr_l1_tuner0.txt", sock0);
-        poll_tuner(1, channel1, "/tmp/hdhr_l1_tuner1.txt", sock1);
+        poll_tuner(device, 0, channel0, sock0);
+        poll_tuner(device, 1, channel1, sock1);
         sleep_one_frame();
     }
     return 0;
