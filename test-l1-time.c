@@ -35,21 +35,22 @@ int hdhomerun_device_set_var(struct hdhomerun_device_t *hd, const char *name,
 
 int hdhomerun_device_get_var(struct hdhomerun_device_t *hd, const char *name,
                              char **pvalue, char **perror) {
+    static char no_signal[] = "No signal";
     static char no_time[] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     assert(hd == &mock_device);
     snprintf(get_name, sizeof(get_name), "%s", name);
     get_count++;
     *perror = get_result == 0 ? "get rejected" : NULL;
-    *pvalue = get_count == 1 ? no_time : real_sample;
+    *pvalue = get_count <= 2 ? no_signal : get_count == 3 ? no_time : real_sample;
     return get_result;
 }
 
-static void check_sample(const char *input, bool expected,
+static void check_sample(const char *input, enum l1_parse_result expected,
                          int64_t expected_sec, int64_t expected_msec,
                          int64_t expected_usec, int64_t expected_nsec) {
     int64_t sec = -1, msec = -1, usec = -1, nsec = -1;
     assert(parse_l1_time(input, &sec, &msec, &usec, &nsec) == expected);
-    if (expected) {
+    if (expected == L1_TIME_OK) {
         assert(sec == expected_sec);
         assert(msec == expected_msec);
         assert(usec == expected_usec);
@@ -64,15 +65,29 @@ static void check_device_calls(void) {
     address.sun_family = AF_UNIX;
     assert(snprintf(address.sun_path, sizeof(address.sun_path), "%s/clock.sock",
                     directory) < (int)sizeof(address.sun_path));
+    int last_send_error = 0;
+    assert(!write_sock_sample(address.sun_path, 1796676331, 973, 186, 603,
+                              &last_send_error));
+    assert(last_send_error == ENOENT);
+    assert(!write_sock_sample(address.sun_path, 1796676331, 973, 186, 603,
+                              &last_send_error));
+    assert(last_send_error == ENOENT);
     int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
     assert(fd >= 0);
     assert(bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0);
 
-    poll_tuner(&mock_device, 1, "atsc:25", address.sun_path);
+    struct timespec start, end;
+    assert(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    poll_tuner(&mock_device, 1, "atsc:25", address.sun_path, &last_send_error);
+    assert(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    int64_t elapsed_ns = (int64_t)(end.tv_sec - start.tv_sec) * 1000000000LL +
+                         end.tv_nsec - start.tv_nsec;
+    assert(elapsed_ns >= 3 * FRAME_INTERVAL_NS);
     assert(strcmp(set_name, "/tuner1/channel") == 0);
     assert(strcmp(set_value, "atsc:25") == 0);
     assert(strcmp(get_name, "/tuner1/l1detail") == 0);
-    assert(get_count == 2);
+    assert(get_count == 4);
+    assert(last_send_error == 0);
     struct chronySockSample sample;
     assert(recv(fd, &sample, sizeof(sample), MSG_DONTWAIT) == sizeof(sample));
     assert(sample.magic == CHRONY_SOCK_MAGIC);
@@ -83,14 +98,14 @@ static void check_device_calls(void) {
 
     get_count = 0;
     set_result = 0;
-    poll_tuner(&mock_device, 0, "atsc:33", address.sun_path);
+    poll_tuner(&mock_device, 0, "atsc:33", address.sun_path, &last_send_error);
     assert(get_count == 0);
     set_result = 1;
     get_result = -1;
-    poll_tuner(&mock_device, 0, "atsc:33", address.sun_path);
+    poll_tuner(&mock_device, 0, "atsc:33", address.sun_path, &last_send_error);
     assert(get_count == 1);
     get_result = 0;
-    poll_tuner(&mock_device, 0, "atsc:33", address.sun_path);
+    poll_tuner(&mock_device, 0, "atsc:33", address.sun_path, &last_send_error);
     assert(get_count == 2);
     assert(recv(fd, &sample, sizeof(sample), MSG_DONTWAIT) == -1);
     assert(errno == EAGAIN || errno == EWOULDBLOCK);
@@ -101,19 +116,21 @@ static void check_device_calls(void) {
 
 int main(void) {
     check_sample("AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADKp+IAPYA=\n",
-                 true, 1700000000, 123, 0, 0);
+                 L1_TIME_OK, 1700000000, 123, 0, 0);
     check_sample("BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAyqfiAD25AA=\n",
-                 true, 1700000000, 123, 456, 0);
+                 L1_TIME_OK, 1700000000, 123, 456, 0);
     check_sample("BgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4AAAAAAAAAAAAAAAAAAAAABlU/EAHtyMVA\r\n",
-                 true, 1700000000, 123, 456, 789);
+                 L1_TIME_OK, 1700000000, 123, 456, 789);
     check_sample("DiQwAABAAICABuAAwIhH////////AAAAABDWLjXX5pdS2gfwQIAAAABhjwAUwIJIJJAAYY8AA/SAAEAAAAABDBKGdMkgAgAAAAOdfQE5ggdAdAEOfyptHLY=\n",
-                 true, 1796676331, 973, 186, 603);
+                 L1_TIME_OK, 1796676331, 973, 186, 603);
     check_sample("BioIAAALQHQAIkYGYvEn////////AAAAABDWLjYlUOp6nF1hAQAAAARSuIEHToqaGPYGgAAACKVxAmqCVqSkAIpXEAP0gAAIDAAABgCwH54VNlQ=\n",
-                 true, 1796676370, 673, 851, 851);
-    check_sample("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", false, 0, 0, 0, 0);
-    check_sample("BgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4=\n", false, 0, 0, 0, 0);
-    check_sample("AA=A\n", false, 0, 0, 0, 0);
-    check_sample("AgAA!\n", false, 0, 0, 0, 0);
+                 L1_TIME_OK, 1796676370, 673, 851, 851);
+    check_sample("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", L1_NO_TIME, 0, 0, 0, 0);
+    check_sample("BgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4=\n", L1_TRUNCATED, 0, 0, 0, 0);
+    check_sample("AA=A\n", L1_INVALID_BASE64, 0, 0, 0, 0);
+    check_sample("AgAA!\n", L1_INVALID_BASE64, 0, 0, 0, 0);
+    check_sample("none", L1_TRUNCATED, 0, 0, 0, 0);
+    check_sample("No signal", L1_INVALID_BASE64, 0, 0, 0, 0);
     check_device_calls();
     return 0;
 }

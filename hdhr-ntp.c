@@ -54,21 +54,28 @@ static bool read_l1_bits(const unsigned char *data, size_t length,
     return true;
 }
 
-static bool parse_l1_time(const char *line,
-                          int64_t *sec, int64_t *msec,
-                          int64_t *usec, int64_t *nsec) {
+enum l1_parse_result {
+    L1_TIME_OK,
+    L1_NO_TIME,
+    L1_INVALID_BASE64,
+    L1_TRUNCATED,
+    L1_ERROR
+};
+
+static enum l1_parse_result parse_l1_time(const char *line,
+                                         int64_t *sec, int64_t *msec,
+                                         int64_t *usec, int64_t *nsec) {
     static const char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t length = strcspn(line, "\r\n");
     if (length == 0 || length % 4 != 0) {
-        fprintf(stderr, "Invalid base64 L1 detail\n");
-        return false;
+        return L1_INVALID_BASE64;
     }
 
     unsigned char *data = malloc(length / 4 * 3);
     if (!data) {
         perror("malloc");
-        return false;
+        return L1_ERROR;
     }
 
     size_t data_length = 0;
@@ -97,14 +104,17 @@ static bool parse_l1_time(const char *line,
     }
     uint32_t flag, num_rf, seconds, milliseconds, microseconds = 0, nanoseconds = 0;
     size_t position = 5;
-    if (!valid || !read_l1_bits(data, data_length, &position, 2, &flag)) {
-        fprintf(stderr, "Invalid base64 or truncated L1 detail\n");
+    if (!valid) {
         free(data);
-        return false;
+        return L1_INVALID_BASE64;
+    }
+    if (!read_l1_bits(data, data_length, &position, 2, &flag)) {
+        free(data);
+        return L1_TRUNCATED;
     }
     if (flag == 0) {
         free(data);
-        return false;
+        return L1_NO_TIME;
     }
 
     /* L1 Basic is 200 bits; L1 Detail starts with version and bonding fields. */
@@ -119,20 +129,20 @@ static bool parse_l1_time(const char *line,
     }
     free(data);
     if (!valid) {
-        fprintf(stderr, "Truncated L1 time\n");
-        return false;
+        return L1_TRUNCATED;
     }
 
     *sec = seconds;
     *msec = milliseconds;
     *usec = microseconds;
     *nsec = nanoseconds;
-    return true;
+    return L1_TIME_OK;
 }
 
 static bool write_sock_sample(const char *sock_path,
                               int64_t ref_sec, int64_t msec,
-                              int64_t usec, int64_t nsec) {
+                              int64_t usec, int64_t nsec,
+                              int *last_send_error) {
     size_t path_len = strlen(sock_path);
     if (path_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         fprintf(stderr, "chrony SOCK path is too long: %s\n", sock_path);
@@ -176,15 +186,20 @@ static bool write_sock_sample(const char *sock_path,
     int saved_errno = errno;
     close(fd);
     if (sent != (ssize_t)sizeof(sample)) {
-        errno = sent < 0 ? saved_errno : EIO;
-        perror("sendto chrony SOCK");
+        int send_error = sent < 0 ? saved_errno : EIO;
+        if (send_error != *last_send_error) {
+            fprintf(stderr, "sendto chrony SOCK %s: %s\n", sock_path, strerror(send_error));
+            *last_send_error = send_error;
+        }
         return false;
     }
+    *last_send_error = 0;
     return true;
 }
 
 static void poll_tuner(struct hdhomerun_device_t *device, int unit,
-                       const char *channel, const char *sock_path) {
+                       const char *channel, const char *sock_path,
+                       int *last_send_error) {
     char name[64];
     char *error = NULL;
     snprintf(name, sizeof(name), "/tuner%d/channel", unit);
@@ -197,6 +212,7 @@ static void poll_tuner(struct hdhomerun_device_t *device, int unit,
 
     snprintf(name, sizeof(name), "/tuner%d/l1detail", unit);
     int64_t sec = 0, msec = 0, usec = 0, nsec = 0;
+    enum l1_parse_result last_result = L1_TIME_OK;
     for (;;) {
         char *detail = NULL;
         error = NULL;
@@ -210,12 +226,34 @@ static void poll_tuner(struct hdhomerun_device_t *device, int unit,
             fprintf(stderr, "Failed to get tuner%d L1 detail: empty response\n", unit);
             return;
         }
-        if (parse_l1_time(detail, &sec, &msec, &usec, &nsec)) {
+        enum l1_parse_result parsed = parse_l1_time(detail, &sec, &msec, &usec, &nsec);
+        if (parsed == L1_TIME_OK) {
             break;
+        }
+        if (parsed == L1_ERROR) return;
+        if (parsed != last_result) {
+            if (parsed == L1_NO_TIME) {
+                fprintf(stderr, "tuner%d (%s): L1 detail contains no time; retrying\n",
+                        unit, channel);
+            } else {
+                char preview[81];
+                size_t i = 0;
+                while (i < sizeof(preview) - 1 && detail[i] &&
+                       detail[i] != '\r' && detail[i] != '\n') {
+                    unsigned char c = (unsigned char)detail[i];
+                    preview[i++] = c >= 32 && c <= 126 ? (char)c : '?';
+                }
+                preview[i] = '\0';
+                fprintf(stderr, "tuner%d (%s): %s L1 detail: %s; retrying\n",
+                        unit, channel,
+                        parsed == L1_INVALID_BASE64 ? "invalid base64" : "truncated",
+                        i ? preview : "(empty)");
+            }
+            last_result = parsed;
         }
     }
 
-    if (write_sock_sample(sock_path, sec, msec, usec, nsec)) {
+    if (write_sock_sample(sock_path, sec, msec, usec, nsec, last_send_error)) {
         printf("tuner%d (%s) -> chrony SOCK %s\n",
                unit, channel, sock_path);
         fflush(stdout);
@@ -228,8 +266,8 @@ static void poll_tuner(struct hdhomerun_device_t *device, int unit,
 int main(int argc, char **argv) {
     const char *sock0 = TUNER0_SOCK;
     const char *sock1 = TUNER1_SOCK;
-    const char *channel0 = "atsc:33";
-    const char *channel1 = "atsc:25";
+    const char *channel0 = "33";
+    const char *channel1 = "25";
     if (argc == 3) {
         channel0 = argv[1];
         channel1 = argv[2];
@@ -244,9 +282,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int sock0_error = 0, sock1_error = 0;
     for (;;) {
-        poll_tuner(device, 0, channel0, sock0);
-        poll_tuner(device, 1, channel1, sock1);
+        poll_tuner(device, 0, channel0, sock0, &sock0_error);
+        poll_tuner(device, 1, channel1, sock1, &sock1_error);
         sleep_one_frame();
     }
     return 0;
